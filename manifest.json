@@ -1,0 +1,47 @@
+{
+  "schemaVersion": 1,
+  "publishedAtUtc": "2026-12-05T14:33:09Z",
+  "expiresAtUtc": "2027-01-04T14:33:09Z",
+  "sheets": [
+    {
+      "slot": 0,
+      "width": 2048,
+      "height": 1536,
+      "sha256": "071007ac1ff26941779f6ccba524a7f7fdf1587fecb5485e36c3dfd1f4f71b75"
+    },
+    {
+      "slot": 1,
+      "width": 2048,
+      "height": 1536,
+      "sha256": "14d85591bd31c7afcfec299610a04a8f09a35f688d3ecd552c25b883fa5e5421"
+    }
+  ],
+  "playlists": {
+    "reception": [
+      {
+        "posterId": "reception/Ad_SimpleVRC",
+        "slot": 0,
+        "x": 8,
+        "y": 21,
+        "w": 1008,
+        "h": 1494
+      },
+      {
+        "posterId": "reception/tipsy_panel_1",
+        "slot": 0,
+        "x": 1032,
+        "y": 21,
+        "w": 1008,
+        "h": 1494
+      },
+      {
+        "posterId": "reception/tipsy_panel_2",
+        "slot": 1,
+        "x": 8,
+        "y": 21,
+        "w": 1008,
+        "h": 1494
+      }
+    ]
+  }
+}

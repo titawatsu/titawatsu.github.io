@@ -1,23 +1,97 @@
 name: Deploy TipsyWorld leaderboard
+
 on:
   workflow_dispatch:
+    inputs:
+      rebuild_ads:
+        description: "Rebuild One-Sheet ad atlases from tipsyworld-telemetry before deploying"
+        required: false
+        default: false
+        type: boolean
+
 concurrency:
   group: account-pages
   cancel-in-progress: false
 
 jobs:
+  pack_ads:
+    if: ${{ inputs.rebuild_ads == true }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out the account site scripts
+        uses: actions/checkout@v4
+        with:
+          path: account-site
+          persist-credentials: false
+
+      - name: Check out ad posters from telemetry with Git LFS
+        uses: actions/checkout@v4
+        with:
+          repository: titawatsu/tipsyworld-telemetry
+          ref: main
+          path: telemetry
+          sparse-checkout: /tipsyworld_ads-US_One_sheet
+          sparse-checkout-cone-mode: false
+          lfs: true
+          persist-credentials: false
+
+      - name: Fetch previous ads-dist state if available
+        run: |
+          if git ls-remote --exit-code --heads "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" ads-dist >/dev/null 2>&1; then
+            git clone --depth 1 --branch ads-dist "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" prev-ads-dist
+          else
+            mkdir -p prev-ads-dist
+          fi
+
+      - name: Pack ad PNG atlases
+        run: |
+          python -m pip install --quiet pillow
+          python account-site/scripts/pack_ads.py \
+            --source-dir telemetry/tipsyworld_ads-US_One_sheet \
+            --prev-dist prev-ads-dist \
+            --out-dir out-ads-dist
+
+      - name: Commit validated ads to ads-dist orphan branch
+        run: |
+          if [ -d prev-ads-dist/.git ]; then
+            mv prev-ads-dist ads-push
+            find ads-push -mindepth 1 -maxdepth 1 ! -name '.git' -exec rm -rf {} +
+          else
+            mkdir -p ads-push
+            git -C ads-push init
+            git -C ads-push remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+            git -C ads-push checkout --orphan ads-dist
+          fi
+          cp -a out-ads-dist/. ads-push/
+          git -C ads-push config user.name "github-actions[bot]"
+          git -C ads-push config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C ads-push add -A
+          if ! git -C ads-push diff --cached --quiet; then
+            git -C ads-push commit -m "Pack One-Sheet ad atlases"
+            git -C ads-push push origin ads-dist
+          else
+            echo "No ad atlas changes to commit to ads-dist"
+          fi
+
   build:
+    needs: [pack_ads]
+    if: ${{ always() && (needs.pack_ads.result == 'success' || needs.pack_ads.result == 'skipped') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
     outputs:
       checksum: ${{ steps.snapshot.outputs.checksum }}
+      ads_published_at: ${{ steps.snapshot.outputs.ads_published_at }}
+      ads_slots: ${{ steps.snapshot.outputs.ads_slots }}
     steps:
       - name: Check out the account site
         uses: actions/checkout@v4
         with:
           path: account-site
           persist-credentials: false
+
       - name: Check out the canonical snapshot
         uses: actions/checkout@v4
         with:
@@ -28,16 +102,27 @@ jobs:
           sparse-checkout-cone-mode: false
           lfs: false
           persist-credentials: false
-      - name: Prepare both published paths
+
+      - name: Check out durable ads-dist branch
+        uses: actions/checkout@v4
+        continue-on-error: true
+        with:
+          ref: ads-dist
+          path: ads-dist
+          lfs: false
+          persist-credentials: false
+
+      - name: Prepare combined Pages artifact
         id: snapshot
         run: |
-          rsync -a --exclude='/.git' --exclude='/.github' account-site/ pages/
+          rsync -a --exclude='/.git' --exclude='/.github' --exclude='/scripts' account-site/ pages/
           python - <<'PY'
           from datetime import datetime
           from hashlib import sha256
           import json
           import os
           from pathlib import Path
+          import shutil
           import subprocess
 
           snapshot = Path("telemetry/leaderboard.json").read_bytes()
@@ -55,9 +140,45 @@ jobs:
 
           commit = subprocess.check_output(["git", "-C", "telemetry", "rev-parse", "HEAD"], text=True).strip()
           print(f"Publishing {commit} with timestamp {published_at.isoformat()}")
+
+          ads_published_at = ""
+          ads_slots = []
+          ads_manifest_src = Path("ads-dist/manifest.json")
+          if ads_manifest_src.is_file():
+              manifest_bytes = ads_manifest_src.read_bytes()
+              if len(manifest_bytes) > 16384:
+                  raise ValueError(f"ads-dist/manifest.json exceeds 16384 bytes ({len(manifest_bytes)})")
+              manifest_doc = json.loads(manifest_bytes)
+              if manifest_doc.get("schemaVersion") != 1:
+                  raise ValueError("Unsupported ads manifest schemaVersion")
+              ads_published_at = str(manifest_doc["publishedAtUtc"])
+
+              ads_out = Path("pages/ads")
+              slots_out = ads_out / "slots"
+              slots_out.mkdir(parents=True, exist_ok=True)
+              (ads_out / "manifest.json").write_bytes(manifest_bytes)
+
+              for sheet in manifest_doc.get("sheets", []):
+                  slot_idx = int(sheet["slot"])
+                  slot_name = f"slot-{slot_idx:02d}.png"
+                  src_png = Path("ads-dist/slots") / slot_name
+                  if not src_png.is_file():
+                      raise FileNotFoundError(f"Missing active ad slot file: {src_png}")
+                  if src_png.read_bytes()[:8] != b"\x89PNG\r\n\x1a\n":
+                      raise ValueError(f"Invalid PNG magic bytes in {src_png}")
+                  shutil.copy2(src_png, slots_out / slot_name)
+                  ads_slots.append(slot_name)
+
+              print(f"Included /ads/ with publishedAtUtc={ads_published_at} and {len(ads_slots)} slot(s)")
+          else:
+              print("No ads-dist/manifest.json found; deploying leaderboard feeds only")
+
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
               print(f"checksum={sha256(snapshot).hexdigest()}", file=output)
+              print(f"ads_published_at={ads_published_at}", file=output)
+              print(f"ads_slots={' '.join(ads_slots)}", file=output)
           PY
+
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v4
         with:
@@ -76,12 +197,16 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+
       - name: Verify the public feeds
         env:
           SNAPSHOT_SHA256: ${{ needs.build.outputs.checksum }}
+          ADS_PUBLISHED_AT: ${{ needs.build.outputs.ads_published_at }}
+          ADS_SLOTS: ${{ needs.build.outputs.ads_slots }}
         run: |
           python - <<'PY'
           from hashlib import sha256
+          import json
           import os
           from time import monotonic, sleep
           from urllib.error import URLError
@@ -93,11 +218,14 @@ jobs:
 
           opener = build_opener(DirectResponse())
           root = "https://titawatsu.github.io"
-          paths = ("/leaderboard.json", "/tipsyworld-udonchips/leaderboard.json")
+          leaderboard_paths = ("/leaderboard.json", "/tipsyworld-udonchips/leaderboard.json")
+          ads_published_at = os.environ.get("ADS_PUBLISHED_AT", "").strip()
+          ads_slots = [s for s in os.environ.get("ADS_SLOTS", "").split() if s]
+
           deadline = monotonic() + 180
           while True:
               failures = []
-              for path in paths:
+              for path in leaderboard_paths:
                   request = Request(root + path, headers={"Cache-Control": "no-cache"})
                   try:
                       with opener.open(request, timeout=10) as response:
@@ -110,8 +238,36 @@ jobs:
                           failures.append(f"{path}: response does not match the snapshot")
                   except (URLError, TimeoutError) as error:
                       failures.append(f"{path}: {error}")
+
+              if ads_published_at:
+                  manifest_req = Request(root + "/ads/manifest.json", headers={"Cache-Control": "no-cache"})
+                  try:
+                      with opener.open(manifest_req, timeout=10) as response:
+                          body = response.read()
+                          if response.status != 200 or len(body) > 16384:
+                              failures.append(f"/ads/manifest.json: status={response.status}, len={len(body)}")
+                          else:
+                              doc = json.loads(body)
+                              if doc.get("publishedAtUtc") != ads_published_at:
+                                  failures.append(
+                                      f"/ads/manifest.json: publishedAtUtc={doc.get('publishedAtUtc')} != {ads_published_at}"
+                                  )
+                  except (URLError, TimeoutError, ValueError) as error:
+                      failures.append(f"/ads/manifest.json: {error}")
+
+                  for slot_name in ads_slots:
+                      slot_path = f"/ads/slots/{slot_name}"
+                      slot_req = Request(root + slot_path, headers={"Cache-Control": "no-cache"})
+                      try:
+                          with opener.open(slot_req, timeout=10) as response:
+                              head = response.read(16)
+                              if response.status != 200 or not head.startswith(b"\x89PNG\r\n\x1a\n"):
+                                  failures.append(f"{slot_path}: invalid status or PNG header")
+                      except (URLError, TimeoutError) as error:
+                          failures.append(f"{slot_path}: {error}")
+
               if not failures:
-                  print("Both public feeds serve the deployed snapshot")
+                  print("All public feeds verified successfully")
                   break
               if monotonic() >= deadline:
                   raise SystemExit("\n".join(failures))
